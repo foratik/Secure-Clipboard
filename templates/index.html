@@ -15,7 +15,7 @@
         })();
     </script>
     <link rel="icon" href="{{ url_for('static', filename='favicon.ico') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='attachment-controls') }}">
 </head>
 <body>
 
@@ -106,9 +106,24 @@
                     <input type="hidden" name="action" value="create">
                     <input type="hidden" name="is_client_encrypted" id="isClientEncrypted" value="0">
                     <textarea name="content" placeholder="متن خود را اینجا بنویسید..." autocomplete="off" id="contentField"></textarea>
-                    <div class="input-group">
-                        <label for="attachment">پیوست اختیاری (حداکثر ۲ مگابایت)</label>
-                        <input type="file" id="attachment" name="attachment">
+                    <div class="attachment-picker">
+                        <label for="attachment" class="attachment-dropzone" id="attachmentDropzone">
+                            <input type="file" id="attachment" name="attachment"
+                                   aria-labelledby="attachmentTitle" aria-describedby="attachmentHint">
+                            <span class="attachment-icon ui-icon" aria-hidden="true">
+                                <svg viewBox="0 0 24 24">
+                                    <path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"></path>
+                                </svg>
+                            </span>
+                            <span class="attachment-copy">
+                                <strong id="attachmentTitle">انتخاب پیوست</strong>
+                                <span id="attachmentHint">فایل را اینجا رها کنید · حداکثر ۲ مگابایت</span>
+                            </span>
+                        </label>
+                        <div class="attachment-selection" id="attachmentSelection" hidden>
+                            <bdi id="attachmentFilename" aria-live="polite"></bdi>
+                            <button type="button" class="attachment-remove" id="removeAttachment">حذف پیوست</button>
+                        </div>
                     </div>
                     <p id="createError" class="flash error" role="alert" hidden></p>
                     
@@ -179,11 +194,37 @@
                 <form method="POST" action="{{ url_for('index') }}" id="viewForm" autocomplete="off">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <input type="hidden" name="action" value="view">
-                    <div class="input-group view-code-group">
-                        <label for="viewCode">کد دسترسی</label>
-                        <input type="text" name="code" id="viewCode" dir="ltr" maxlength="32"
+                    {% set file_mode = view_mode == 'file' %}
+                    <fieldset class="view-mode">
+                        <legend>نوع کلیپ</legend>
+                        <div class="view-mode-options">
+                            <label>
+                                <input type="radio" name="view_mode" value="text" {{ 'checked' if not file_mode }}
+                                       aria-controls="textCodeFields">
+                                <span>متن</span>
+                            </label>
+                            <label>
+                                <input type="radio" name="view_mode" value="file" {{ 'checked' if file_mode }}
+                                       aria-controls="fileCodeFields">
+                                <span>فایل</span>
+                            </label>
+                        </div>
+                    </fieldset>
+                    <fieldset class="view-code-group" id="textCodeFields" {{ 'hidden disabled' if file_mode }}>
+                        <legend>کد ۶ رقمی</legend>
+                        <div class="code-input-container">
+                            {% for digit in range(1, 7) %}
+                            <input type="text" name="code_digit" class="code-digit" inputmode="numeric"
+                                   aria-label="رقم {{ digit | to_farsi }} از ۶" maxlength="1"
+                                   pattern="[0-9۰-۹٠-٩]" required>
+                            {% endfor %}
+                        </div>
+                    </fieldset>
+                    <fieldset class="view-code-group" id="fileCodeFields" {{ 'hidden disabled' if not file_mode }}>
+                        <label for="viewCode">کد ۳۲ کاراکتری فایل</label>
+                        <input type="text" name="code" id="viewCode" dir="ltr" maxlength="32" minlength="32"
                                autocapitalize="off" spellcheck="false" required>
-                    </div>
+                    </fieldset>
                     <button type="submit" class="btn btn-primary btn-with-icon">
                         <span class="ui-icon" aria-hidden="true">
                             <svg viewBox="0 0 24 24">
@@ -463,6 +504,106 @@
             }
         }
 
+        function setupViewForm(form) {
+            const modes = form.querySelectorAll('[name="view_mode"]');
+            const textFields = document.getElementById('textCodeFields');
+            const fileFields = document.getElementById('fileCodeFields');
+            const digits = [...textFields.querySelectorAll('.code-digit')];
+            const normalizeDigits = value => value.replace(/[۰-۹٠-٩]/g, digit =>
+                String('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩'.indexOf(digit) % 10)
+            ).replace(/[^0-9]/g, '');
+
+            function updateMode() {
+                const fileMode = form.elements.view_mode.value === 'file';
+                textFields.disabled = textFields.hidden = fileMode;
+                fileFields.disabled = fileFields.hidden = !fileMode;
+            }
+
+            modes.forEach(mode => mode.addEventListener('change', updateMode));
+            updateMode();
+            digits.forEach((field, index) => {
+                field.addEventListener('input', () => {
+                    field.value = normalizeDigits(field.value).slice(0, 1);
+                    if (field.value) digits[index + 1]?.focus();
+                });
+                field.addEventListener('keydown', event => {
+                    if (event.key === 'Backspace' && !field.value) digits[index - 1]?.focus();
+                    if (event.key === 'ArrowLeft') digits[index - 1]?.focus();
+                    if (event.key === 'ArrowRight') digits[index + 1]?.focus();
+                });
+                field.addEventListener('paste', event => {
+                    event.preventDefault();
+                    const pasted = normalizeDigits(event.clipboardData.getData('text'));
+                    if (!pasted) return;
+                    const start = pasted.length === digits.length ? 0 : index;
+                    for (const [offset, digit] of Array.from(pasted.slice(0, digits.length - start)).entries()) {
+                        digits[start + offset].value = digit;
+                    }
+                    digits[Math.min(start + pasted.length, digits.length - 1)].focus();
+                });
+                field.addEventListener('focus', () => field.select());
+            });
+        }
+
+        function setupAttachmentPicker(input, errorBox, submitButton) {
+            const dropzone = document.getElementById('attachmentDropzone');
+            const selection = document.getElementById('attachmentSelection');
+            const filename = document.getElementById('attachmentFilename');
+            const remove = document.getElementById('removeAttachment');
+
+            function showSelection() {
+                const file = input.files[0];
+                filename.textContent = file?.name || '';
+                selection.hidden = !file;
+                dropzone.classList.toggle('has-file', Boolean(file));
+            }
+
+            function validateFile(files, isDirectory = false) {
+                let error = '';
+                if (isDirectory || files.length !== 1) {
+                    error = 'یک فایل انتخاب کنید.';
+                } else if (files[0].size > maxFileBytes) {
+                    error = 'حداکثر حجم فایل ۲ مگابایت است.';
+                }
+                if (error) input.value = '';
+                errorBox.textContent = error;
+                errorBox.hidden = !error;
+                return !error;
+            }
+
+            input.addEventListener('change', () => {
+                if (input.files.length) validateFile(input.files);
+                showSelection();
+            });
+            remove.addEventListener('click', () => {
+                if (submitButton.disabled) return;
+                input.value = '';
+                showSelection();
+                input.focus();
+            });
+
+            dropzone.addEventListener('dragover', event => {
+                if (!event.dataTransfer.types.includes('Files')) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = submitButton.disabled ? 'none' : 'copy';
+                dropzone.classList.toggle('is-dragging', !submitButton.disabled);
+            });
+            dropzone.addEventListener('dragleave', event => {
+                if (!dropzone.contains(event.relatedTarget)) dropzone.classList.remove('is-dragging');
+            });
+            dropzone.addEventListener('drop', event => {
+                if (!event.dataTransfer.types.includes('Files')) return;
+                event.preventDefault();
+                dropzone.classList.remove('is-dragging');
+                if (submitButton.disabled) return;
+                const { files, items } = event.dataTransfer;
+                if (validateFile(files, items[0]?.webkitGetAsEntry?.()?.isDirectory)) {
+                    input.files = files;
+                }
+                showSelection();
+            });
+        }
+
         document.addEventListener('DOMContentLoaded', () => {
             const themeBtn = document.getElementById('themeToggle');
             if (themeBtn) {
@@ -480,6 +621,9 @@
             document.getElementById('decryptButton')?.addEventListener('click', decryptClientPayload);
             if (attachmentName) enableAttachmentDownload(base64ToBytes(attachmentData), attachmentName);
 
+            const viewForm = document.getElementById('viewForm');
+            if (viewForm) setupViewForm(viewForm);
+
             const form = document.getElementById('createForm');
             if (!form) return;
             const text = document.getElementById('contentField');
@@ -490,6 +634,7 @@
             const progress = document.getElementById('encryptingIndicator');
             const errorBox = document.getElementById('createError');
             password.disabled = false;
+            setupAttachmentPicker(attachment, errorBox, button);
 
             form.addEventListener('submit', async event => {
                 event.preventDefault();

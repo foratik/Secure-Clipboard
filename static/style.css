@@ -652,20 +652,36 @@ html[data-resolved-theme="dark"] textarea,
 
 .code-input-container {
     display: flex;
-    gap: 16px;
+    gap: clamp(5px, 3vw, 16px);
     justify-content: center;
     direction: ltr;
     margin-top: 0px;
 }
 
 .view-code-group {
-    margin-top: 30px;
-    margin-bottom: 20px;
-    padding: 6px 0;
+    min-inline-size: 0;
+    margin: 18px 0 20px;
+    padding: 0;
+    border: 0;
 }
 
-.view-code-group label {
+.view-code-group label,
+.view-code-group legend {
+    display: block;
     margin-bottom: 8px;
+}
+
+#viewForm .code-digit {
+    width: 50px;
+    min-width: 0;
+    flex: 0 1 50px;
+    padding-inline: 2px;
+    font-variant-numeric: tabular-nums;
+}
+
+#viewForm .code-digit:focus-visible {
+    outline: 2px solid var(--clipboard-accent);
+    outline-offset: 2px;
 }
 
 .code-digit {
@@ -1630,16 +1646,165 @@ html[data-resolved-theme="dark"] .link-display:hover,
     overflow-wrap: anywhere;
 }
 
+#createForm, #viewForm {
+    --clipboard-accent: #2865ca;
+    --clipboard-tint: color-mix(in srgb, var(--public-code-bg) 88%, var(--clipboard-accent));
+}
+
+html[data-theme="dark"] #createForm,
+html[data-theme="dark"] #viewForm {
+    --clipboard-accent: #70dcff;
+}
+
+.attachment-picker {
+    margin: 12px 0 20px;
+}
+
+.attachment-dropzone {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    min-height: 76px;
+    padding: 12px 14px;
+    border: 1.5px dashed var(--public-code-border);
+    border-radius: 14px;
+    background: var(--public-code-bg);
+    transition: background-color .18s ease, border-color .18s ease;
+}
+
+.attachment-dropzone:hover,
+.attachment-dropzone:focus-within,
+.attachment-dropzone.is-dragging {
+    border-color: var(--clipboard-accent);
+    background: var(--clipboard-tint);
+}
+
+.attachment-dropzone:focus-within {
+    outline: 2px solid var(--clipboard-accent);
+    outline-offset: 2px;
+}
+
+.attachment-dropzone.has-file {
+    border-style: solid;
+}
+
 #attachment {
-    max-width: 100%;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+}
+
+.attachment-icon {
+    width: 38px;
+    height: 38px;
+    padding: 9px;
+    border-radius: 11px;
+    background: var(--clipboard-tint);
+    color: var(--clipboard-accent);
+}
+
+.attachment-copy {
+    display: grid;
+    gap: 3px;
+}
+
+#attachmentHint {
+    color: var(--public-muted);
+    font-size: .82em;
+}
+
+.attachment-selection {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 7px;
+    padding: 4px 10px 4px 4px;
+    color: var(--public-text);
+    font-size: .86em;
+}
+
+.attachment-selection bdi {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.attachment-remove {
+    flex-shrink: 0;
+    padding: 6px 9px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--public-secondary-bg);
+    color: var(--public-secondary-text);
     font: inherit;
-    color: inherit;
+    cursor: pointer;
+}
+
+.view-mode {
+    min-inline-size: 0;
+    border: 0;
+}
+
+.view-mode legend {
+    margin-bottom: 8px;
+    color: var(--public-muted);
+    font-size: .88em;
+}
+
+.view-mode-options {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--public-input-border);
+    border-radius: 12px;
+    background: var(--public-code-bg);
+}
+
+.view-mode-options label {
+    position: relative;
+    display: block;
+}
+
+.view-mode-options input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+}
+
+.view-mode-options span {
+    display: block;
+    padding: 7px 10px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: var(--public-muted);
+    text-align: center;
+}
+
+.view-mode-options input:checked + span {
+    border-color: var(--public-input-border);
+    background: var(--public-input-bg);
+    color: var(--clipboard-accent);
+    font-weight: bold;
+}
+
+.view-mode-options input:focus-visible + span,
+.attachment-remove:focus-visible {
+    outline: 2px solid var(--clipboard-accent);
+    outline-offset: 1px;
 }
 
 #downloadAttachment {
     overflow-wrap: anywhere;
 }
 
-#downloadAttachment[hidden], #createError[hidden] {
+#downloadAttachment[hidden], #createError[hidden], .attachment-selection[hidden] {
     display: none;
 }

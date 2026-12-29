@@ -56,6 +56,7 @@ MAX_CLIENT_METADATA_BYTES = 512 * 1024
 MAX_ATTACHMENT_STORAGE = 128 * 1024 * 1024
 app.config.update(MAX_FILE_BYTES=MAX_FILE_BYTES, MAX_TEXT_BYTES=MAX_TEXT_BYTES,
                   MAX_CLIENT_METADATA_BYTES=MAX_CLIENT_METADATA_BYTES)
+CODE_DIGIT_TRANSLATION = str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789')
 CODE_PATTERN = re.compile(r'(?:[0-9]{6}|[A-Za-z0-9_-]{32})')
 app.config.update(
     MAX_CONTENT_LENGTH=3 * 1024 * 1024,
@@ -617,10 +618,17 @@ def index():
 
         if action == 'view':
             active_tab = 'view'
+            mode = request.form.get('view_mode')
             code = request.form.get('code', '').strip()
-            if not CODE_PATTERN.fullmatch(code):
+            if mode == 'text':
+                digits = request.form.getlist('code_digit')
+                if len(digits) == 6 and all(re.fullmatch(r'[0-9۰-۹٠-٩]', digit) for digit in digits):
+                    code = ''.join(digits).translate(CODE_DIGIT_TRANSLATION)
+                else:
+                    code = ''
+            if not CODE_PATTERN.fullmatch(code) or (mode == 'file' and len(code) != 32):
                 flash('کد وارد شده معتبر نیست.', 'error')
-                return render_template('index.html', active_tab=active_tab)
+                return render_template('index.html', active_tab=active_tab, view_mode=mode)
             return redirect(url_for('view_clip', code=code), code=303)
 
     return render_template('index.html', active_tab=active_tab)
