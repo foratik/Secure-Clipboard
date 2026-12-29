@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>کلیپ بورد موقت</title>
-    <script>
+    <script nonce="{{ g.csp_nonce }}">
         (function () {
             const systemTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
             const savedTheme = localStorage.getItem('secureClipboardTheme');
@@ -45,16 +45,19 @@
             <div class="success-box">
                 <h3>کلیپ شما با موفقیت ایجاد شد!</h3>
                 <p>کد دسترسی شما:</p>
-                <div class="code-display" id="copyCode" onclick="copyToClipboard(this, '{{ created_code }}')">{{ created_code }}</div>
+                <div class="code-display" id="copyCode" dir="ltr">{{ created_code }}</div>
                 <p>لینک مستقیم:</p>
-                <div class="link-display" id="copyLink" onclick="copyToClipboard(this, '{{ request.url_root }}{{ created_code }}')">{{ request.url_root }}{{ created_code }}</div>
+                <div class="link-display" id="copyLink" dir="ltr">{{ request.url_root }}{{ created_code }}</div>
                 <p>برای کپی کردن روی کد یا لینک کلیک کنید.</p>
                 <a href="/" class="btn btn-secondary">بازگشت به خانه</a>
             </div>
-        {% elif clip_content %}
+        {% elif clip_content or attachment_name %}
             <div class="result-box">
                 <h3>محتوای کلیپ:</h3>
-                <textarea readonly>{{ clip_content }}</textarea>
+                {% if clip_content %}<textarea readonly>{{ clip_content }}</textarea>{% endif %}
+                {% if attachment_name %}
+                <p><a id="downloadAttachment" class="btn btn-primary" hidden></a></p>
+                {% endif %}
                 <a href="/" class="btn btn-secondary">ایجاد کلیپ جدید</a>
             </div>
         {% elif client_encrypted_payload %}
@@ -63,10 +66,22 @@
                 <div class="input-group">
                     <input type="password" id="clientDecryptPassword" placeholder="گذرواژه را وارد کنید" autocomplete="off">
                 </div>
-                <button type="button" class="btn btn-primary" onclick="decryptClientPayload()">رمزگشایی</button>
+                <button type="button" class="btn btn-primary" id="decryptButton">رمزگشایی</button>
                 <div id="decryptError" class="flash error" style="display:none; margin-top:10px;"></div>
                 <textarea id="decryptedContent" readonly style="display:none; margin-top:10px;"></textarea>
+                {% if attachment_data %}
+                <p><a id="downloadAttachment" class="btn btn-primary" hidden></a></p>
+                {% endif %}
                 <a href="/" class="btn btn-secondary">بازگشت به خانه</a>
+            </div>
+        {% elif confirm_one_time_file %}
+            <div class="direct-view-box">
+                <h3>کلیپ یکبارمصرف</h3>
+                <p>با باز کردن کلیپ، لینک برای بازدیدهای بعدی غیرفعال می‌شود.</p>
+                <form method="POST" action="{{ url_for('view_clip', code=direct_code) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-primary" id="openOneTime">باز کردن کلیپ</button>
+                </form>
             </div>
         {% elif direct_code and requires_password %}
             <div class="direct-view-box">
@@ -81,16 +96,21 @@
             </div>
         {% else %}
             <div class="tabs">
-                <button class="tab-btn {% if active_tab == 'create' %}active{% endif %}" onclick="openTab('create')">ایجاد کلیپ‌بورد</button>
-                <button class="tab-btn {% if active_tab == 'view' %}active{% endif %}" onclick="openTab('view')">مشاهده کلیپ‌بورد</button>
+                <button type="button" class="tab-btn {% if active_tab == 'create' %}active{% endif %}" data-tab="create">ایجاد کلیپ‌بورد</button>
+                <button type="button" class="tab-btn {% if active_tab == 'view' %}active{% endif %}" data-tab="view">مشاهده کلیپ‌بورد</button>
             </div>
 
             <div id="create" class="tab-content {% if active_tab == 'create' %}active{% endif %}">
-                <form method="POST" action="{{ url_for('index') }}" id="createForm" autocomplete="off">
+                <form method="POST" action="{{ url_for('index') }}" id="createForm" enctype="multipart/form-data" autocomplete="off">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <input type="hidden" name="action" value="create">
                     <input type="hidden" name="is_client_encrypted" id="isClientEncrypted" value="0">
-                    <textarea name="content" placeholder="متن خود را اینجا بنویسید..." required autocomplete="off" id="contentField"></textarea>
+                    <textarea name="content" placeholder="متن خود را اینجا بنویسید..." autocomplete="off" id="contentField"></textarea>
+                    <div class="input-group">
+                        <label for="attachment">پیوست اختیاری (حداکثر ۲ مگابایت)</label>
+                        <input type="file" id="attachment" name="attachment">
+                    </div>
+                    <p id="createError" class="flash error" role="alert" hidden></p>
                     
                     <div class="options-grid">
                         <div class="input-group">
@@ -103,7 +123,7 @@
                                 </span>
                                 گذرواژه (اختیاری)
                             </label>
-                            <input type="password" id="password" placeholder="گذرواژه‌ی امن" autocomplete="off">
+                            <input type="password" id="password" disabled placeholder="گذرواژه‌ی امن" autocomplete="off">
                         </div>
                         
                         <div class="input-group">
@@ -160,18 +180,9 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <input type="hidden" name="action" value="view">
                     <div class="input-group view-code-group">
-                        <label>
-                            کد ۶ رقمی
-                        </label>
-                        <div class="code-input-container">
-                            <input type="text" class="code-digit" maxlength="1" pattern="[0-9]" inputmode="numeric" autocomplete="off">
-                            <input type="text" class="code-digit" maxlength="1" pattern="[0-9]" inputmode="numeric" autocomplete="off">
-                            <input type="text" class="code-digit" maxlength="1" pattern="[0-9]" inputmode="numeric" autocomplete="off">
-                            <input type="text" class="code-digit" maxlength="1" pattern="[0-9]" inputmode="numeric" autocomplete="off">
-                            <input type="text" class="code-digit" maxlength="1" pattern="[0-9]" inputmode="numeric" autocomplete="off">
-                            <input type="text" class="code-digit" maxlength="1" pattern="[0-9]" inputmode="numeric" autocomplete="off">
-                            <input type="hidden" name="code" id="hiddenCode">
-                        </div>
+                        <label for="viewCode">کد دسترسی</label>
+                        <input type="text" name="code" id="viewCode" dir="ltr" maxlength="32"
+                               autocapitalize="off" spellcheck="false" required>
                     </div>
                     <button type="submit" class="btn btn-primary btn-with-icon">
                         <span class="ui-icon" aria-hidden="true">
@@ -180,15 +191,22 @@
                                 <circle cx="12" cy="12" r="3"></circle>
                             </svg>
                         </span>
-                        مشاهده متن
+                        مشاهده کلیپ
                     </button>
                 </form>
             </div>
         {% endif %}
     </div>
 
-    <script>
-        const csrfToken = {{ csrf_token()|tojson|safe }};
+    <script nonce="{{ g.csp_nonce }}">
+        const attachmentData = {{ attachment_data|default(none)|tojson }};
+        const attachmentName = {{ attachment_name|default(none)|tojson }};
+        const clientPayload = {{ client_encrypted_payload|default(none)|tojson }};
+        const maxFileBytes = {{ config.MAX_FILE_BYTES }};
+        const maxTextBytes = {{ config.MAX_TEXT_BYTES }};
+        const maxMetadataBytes = {{ config.MAX_CLIENT_METADATA_BYTES }};
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder('utf-8', { fatal: true });
 
         function getResolvedTheme(theme) {
             return theme === 'dark' ? 'dark' : 'light';
@@ -234,7 +252,7 @@
             applyTheme(next);
         }
 
-        function openTab(tabName) {
+        function openTab(tabName, button) {
             const contents = document.getElementsByClassName('tab-content');
             const btns = document.getElementsByClassName('tab-btn');
             
@@ -246,49 +264,7 @@
             }
             
             document.getElementById(tabName).classList.add('active');
-            event.currentTarget.classList.add('active');
-        }
-
-        const inputs = document.querySelectorAll('.code-digit');
-        inputs.forEach((input, index) => {
-            input.addEventListener('input', (e) => {
-                const val = e.target.value;
-                if (!/^\d$/.test(val)) {
-                    e.target.value = '';
-                    return;
-                }
-                if (index < inputs.length - 1) {
-                    inputs[index + 1].focus();
-                }
-                updateHiddenCode();
-            });
-
-            input.addEventListener('keydown', (e) => {
-                if (e.key === 'Backspace' && !e.target.value && index > 0) {
-                    inputs[index - 1].focus();
-                }
-            });
-            
-            input.addEventListener('paste', (e) => {
-                e.preventDefault();
-                const pasteData = (e.clipboardData || window.clipboardData).getData('text');
-                const digits = pasteData.replace(/\D/g, '').split('');
-                digits.forEach((digit, i) => {
-                    if (inputs[index + i]) {
-                        inputs[index + i].value = digit;
-                    }
-                });
-                if (inputs[index + digits.length]) {
-                    inputs[index + digits.length].focus();
-                }
-                updateHiddenCode();
-            });
-        });
-
-        function updateHiddenCode() {
-            let code = '';
-            inputs.forEach(input => code += input.value);
-            document.getElementById('hiddenCode').value = code;
+            button.classList.add('active');
         }
 
         function showCopySuccess(element) {
@@ -346,7 +322,9 @@
 
         function bytesToBase64(bytes) {
             let binary = '';
-            bytes.forEach(byte => binary += String.fromCharCode(byte));
+            for (let offset = 0; offset < bytes.length; offset += 8192) {
+                binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+            }
             return btoa(binary);
         }
 
@@ -360,7 +338,6 @@
         }
 
         async function deriveAesKey(password, salt, iterations) {
-            const encoder = new TextEncoder();
             const keyMaterial = await crypto.subtle.importKey(
                 'raw',
                 encoder.encode(password),
@@ -386,174 +363,172 @@
             );
         }
 
-        async function encryptClientSide(plainText, password) {
-            const encoder = new TextEncoder();
+        async function encryptClientSide(text, password, file) {
             const salt = crypto.getRandomValues(new Uint8Array(16));
             const iv = crypto.getRandomValues(new Uint8Array(12));
             const iter = 250000;
             const key = await deriveAesKey(password, salt, iter);
-
-            const cipherBuffer = await crypto.subtle.encrypt(
-                { name: 'AES-GCM', iv },
-                key,
-                encoder.encode(plainText)
-            );
-
-            return {
-                v: 1,
+            let metadata = text;
+            let fileIv;
+            if (file) {
+                // Both IVs are fresh for this key, and the file is bound to the encrypted metadata.
+                do {
+                    fileIv = crypto.getRandomValues(new Uint8Array(12));
+                } while (bytesToBase64(fileIv) === bytesToBase64(iv));
+                metadata = JSON.stringify({ text, name: file.name, fileIv: bytesToBase64(fileIv) });
+            }
+            const metadataBytes = encoder.encode(metadata);
+            if (metadataBytes.length > (file ? maxMetadataBytes : maxTextBytes)) {
+                throw new Error('حجم متن از حد مجاز بیشتر است.');
+            }
+            const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, metadataBytes);
+            const payload = {
+                v: file ? 2 : 1,
                 alg: 'AES-GCM',
                 kdf: 'PBKDF2',
                 iter,
                 salt: bytesToBase64(salt),
                 iv: bytesToBase64(iv),
-                ct: bytesToBase64(new Uint8Array(cipherBuffer))
+                ct: bytesToBase64(new Uint8Array(ciphertext))
             };
+            let encryptedFile;
+            if (file) {
+                const bytes = await file.arrayBuffer();
+                const encrypted = await crypto.subtle.encrypt(
+                    { name: 'AES-GCM', iv: fileIv, additionalData: ciphertext }, key, bytes
+                );
+                encryptedFile = new File([encrypted], 'attachment.bin', { type: 'application/octet-stream' });
+            }
+            return { payload, encryptedFile };
         }
 
-        function getClientPayloadObject() {
-            const rawPayload = {{ client_encrypted_payload|tojson|safe if client_encrypted_payload else 'null' }};
-            if (!rawPayload) {
-                return null;
-            }
-
-            if (typeof rawPayload === 'string') {
-                return JSON.parse(rawPayload);
-            }
-
-            return rawPayload;
+        function enableAttachmentDownload(bytes, filename) {
+            const link = document.getElementById('downloadAttachment');
+            const basename = filename.split(/[\/\\]/).pop()
+                .replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '')
+                .trim().replace(/^\.+|[. ]+$/g, '').slice(0, 160) || 'attachment';
+            if (link.href) URL.revokeObjectURL(link.href);
+            link.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+            link.download = basename;
+            link.textContent = 'دانلود فایل ' + basename;
+            link.hidden = false;
         }
 
-        async function decryptClientPayload() {
-            const payload = getClientPayloadObject();
-            if (!payload) {
-                return;
-            }
-
+        async function decryptClientPayload(event) {
             const passwordInput = document.getElementById('clientDecryptPassword');
             const errorBox = document.getElementById('decryptError');
             const output = document.getElementById('decryptedContent');
+            const button = event.currentTarget;
             const password = passwordInput.value;
-
             errorBox.style.display = 'none';
-            output.style.display = 'none';
-
             if (!password) {
                 errorBox.textContent = 'گذرواژه را وارد کنید.';
                 errorBox.style.display = 'block';
                 return;
             }
 
+            button.disabled = true;
             try {
+                const payload = JSON.parse(clientPayload);
+                if (![1, 2].includes(payload.v) || payload.iter !== 250000) throw new Error();
                 const salt = base64ToBytes(payload.salt);
                 const iv = base64ToBytes(payload.iv);
-                const cipherBytes = base64ToBytes(payload.ct);
+                const ciphertext = base64ToBytes(payload.ct);
                 const key = await deriveAesKey(password, salt, payload.iter);
+                const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+                let text = decoder.decode(plaintext);
 
-                const plainBuffer = await crypto.subtle.decrypt(
-                    { name: 'AES-GCM', iv },
-                    key,
-                    cipherBytes
-                );
-
-                output.value = new TextDecoder().decode(plainBuffer);
-                output.style.display = 'block';
-
-                const clipCode = {{ (direct_code or '')|tojson|safe }};
-                const isOneTimeClientClip = {{ 1 if client_clip_is_one_time else 0 }};
-                const consumeEndpoint = {{ url_for('consume_client_clip')|tojson|safe }};
-
-                if (isOneTimeClientClip && clipCode && !window.__clientClipConsumed) {
-                    const body = new URLSearchParams();
-                    body.append('code', clipCode);
-
-                    fetch(consumeEndpoint, {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-                            'X-CSRF-Token': csrfToken
-                        },
-                        body: body.toString()
-                    }).finally(() => {
-                        window.__clientClipConsumed = true;
-                    });
+                if (payload.v === 2) {
+                    const metadata = JSON.parse(text);
+                    if (typeof metadata.text !== 'string' || typeof metadata.name !== 'string') throw new Error();
+                    const fileCiphertext = base64ToBytes(attachmentData);
+                    if (fileCiphertext.length > maxFileBytes + 16) throw new Error();
+                    const file = await crypto.subtle.decrypt(
+                        { name: 'AES-GCM', iv: base64ToBytes(metadata.fileIv), additionalData: ciphertext },
+                        key,
+                        fileCiphertext
+                    );
+                    enableAttachmentDownload(file, metadata.name);
+                    text = metadata.text;
                 }
-            } catch (e) {
+
+                output.value = text;
+                output.style.display = text ? 'block' : 'none';
+                passwordInput.value = '';
+            } catch (error) {
                 errorBox.textContent = 'گذرواژه اشتباه است یا داده معتبر نیست.';
                 errorBox.style.display = 'block';
+            } finally {
+                button.disabled = false;
             }
         }
 
-        document.addEventListener('DOMContentLoaded', function() {
+        document.addEventListener('DOMContentLoaded', () => {
             const themeBtn = document.getElementById('themeToggle');
             if (themeBtn) {
-                const initial = document.documentElement.getAttribute('data-theme') || 'light';
-                applyTheme(initial);
+                applyTheme(document.documentElement.getAttribute('data-theme') || 'light');
                 themeBtn.addEventListener('click', cycleTheme);
             }
-
-            const createForm = document.getElementById('createForm');
-            if (!createForm) {
-                return;
+            document.querySelectorAll('[data-tab]').forEach(button => {
+                button.addEventListener('click', () => openTab(button.dataset.tab, button));
+            });
+            for (const id of ['copyCode', 'copyLink']) {
+                const element = document.getElementById(id);
+                const text = element?.textContent;
+                element?.addEventListener('click', () => copyToClipboard(element, text));
             }
+            document.getElementById('decryptButton')?.addEventListener('click', decryptClientPayload);
+            if (attachmentName) enableAttachmentDownload(base64ToBytes(attachmentData), attachmentName);
 
+            const form = document.getElementById('createForm');
+            if (!form) return;
+            const text = document.getElementById('contentField');
+            const attachment = document.getElementById('attachment');
+            const password = document.getElementById('password');
+            const flag = document.getElementById('isClientEncrypted');
+            const button = document.getElementById('submitBtn');
+            const progress = document.getElementById('encryptingIndicator');
+            const errorBox = document.getElementById('createError');
+            password.disabled = false;
 
-            createForm.addEventListener('submit', async (event) => {
-                
-                const contentField = document.getElementById('contentField');
-                const passwordField = document.getElementById('password');
-                const clientEncryptedFlag = document.getElementById('isClientEncrypted');
-                const submitBtn = document.getElementById('submitBtn');
-                const encryptingIndicator = document.getElementById('encryptingIndicator');
-
-
-                if (!contentField || !passwordField || !clientEncryptedFlag) return;
-
-                if (createForm.dataset.preparedSubmit === '1') {
-                    createForm.dataset.preparedSubmit = '0';
-                    return;
-                }
-
+            form.addEventListener('submit', async event => {
                 event.preventDefault();
-
-                const passwordValue = passwordField.value.trim();
-
-                if (!passwordValue) {
-                    // No password: send plaintext content to server
-                    // Server will encrypt it server-side
-                    clientEncryptedFlag.value = '0';
-                    createForm.dataset.preparedSubmit = '1';
-                    createForm.submit();
-                    return;
-                }
+                if (button.disabled) return;
+                button.disabled = true;
+                errorBox.hidden = true;
 
                 try {
-                    // Password provided: encrypt client-side
-                    contentField.style.display = 'none';
-                    submitBtn.disabled = true;
-                    encryptingIndicator.style.display = 'block';
+                    const file = attachment.files[0];
+                    const passphrase = password.value.trim();
+                    if (!text.value && !file) throw new Error('متن یا فایل را وارد کنید.');
+                    if (file && file.size > maxFileBytes) throw new Error('حداکثر حجم فایل ۲ مگابایت است.');
+                    if (encoder.encode(text.value).length > maxTextBytes) {
+                        throw new Error('حداکثر حجم متن ۲۵۶ کیبی‌بایت است.');
+                    }
 
-                    const payload = await encryptClientSide(contentField.value, passwordValue);
-                    
-                    // Send only encrypted payload, do NOT send plaintext
-                    contentField.value = JSON.stringify(payload);
-                    clientEncryptedFlag.value = '1';
-                    passwordField.value = '';
-                    
-                    createForm.dataset.preparedSubmit = '1';
-                    createForm.submit();
-                } catch (e) {
-                    contentField.style.display = 'block';
-                    submitBtn.disabled = false;
-                    encryptingIndicator.style.display = 'none';
-                    alert('خطا در رمزنگاری: ' + e.message);
+                    if (passphrase) {
+                        if (!window.isSecureContext || !crypto.subtle) {
+                            throw new Error('رمزنگاری در مرورگر به اتصال امن نیاز دارد.');
+                        }
+                        progress.style.display = 'block';
+                        const { payload, encryptedFile } = await encryptClientSide(text.value, passphrase, file);
+                        if (encryptedFile) {
+                            const transfer = new DataTransfer();
+                            transfer.items.add(encryptedFile);
+                            attachment.files = transfer.files;
+                        }
+                        text.value = JSON.stringify(payload);
+                        flag.value = '1';
+                        password.value = '';
+                    }
+                    HTMLFormElement.prototype.submit.call(form);
+                } catch (error) {
+                    errorBox.textContent = error.message || 'آماده‌سازی کلیپ انجام نشد.';
+                    errorBox.hidden = false;
+                    progress.style.display = 'none';
+                    button.disabled = false;
                 }
             });
-
-            const initialPassword = {{ (initial_password or '')|tojson|safe }};
-            if (initialPassword && document.getElementById('clientDecryptPassword')) {
-                document.getElementById('clientDecryptPassword').value = initialPassword;
-                decryptClientPayload();
-            }
         });
     </script>
 </body>

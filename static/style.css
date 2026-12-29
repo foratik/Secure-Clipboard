@@ -1625,3 +1625,21 @@ html[data-resolved-theme="dark"] .link-display:hover,
     border-color: rgba(0, 212, 212, 0.35);
 }
 
+
+.code-display, .link-display {
+    overflow-wrap: anywhere;
+}
+
+#attachment {
+    max-width: 100%;
+    font: inherit;
+    color: inherit;
+}
+
+#downloadAttachment {
+    overflow-wrap: anywhere;
+}
+
+#downloadAttachment[hidden], #createError[hidden] {
+    display: none;
+}

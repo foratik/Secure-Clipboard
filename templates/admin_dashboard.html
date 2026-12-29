@@ -7,7 +7,7 @@
     <link rel="preload" href="{{ url_for('static', filename='Vazir-Regular-FD.woff2') }}" as="font" type="font/woff2" crossorigin="anonymous">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <script src="{{ url_for('static', filename='chart.umd.min.js') }}"></script>
-    <script>
+    <script nonce="{{ g.csp_nonce }}">
         // Use project font for charts
         if (typeof Chart !== 'undefined' && Chart.defaults) {
             Chart.defaults.font.family = "Vazir, sans-serif";
@@ -136,7 +136,7 @@
         </section>
     </div>
 
-    <script>
+    <script nonce="{{ g.csp_nonce }}">
         const dashboardData = {{ dashboard_data | tojson }};
 
         function createLineChart(canvasId, labels, values, labelText, color) {

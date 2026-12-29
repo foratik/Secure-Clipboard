@@ -1,14 +1,29 @@
+import base64
+import binascii
+import re
+from contextlib import closing
+from io import BytesIO
+from threading import Lock
+from time import monotonic
 import sqlite3
 import secrets
 import os
 import json
 from functools import wraps
 from datetime import datetime, timedelta
-from flask import Flask, render_template, request, redirect, url_for, flash, send_from_directory, session, jsonify
-from werkzeug.security import generate_password_hash, check_password_hash
+from flask import Flask, Request, render_template, request, redirect, url_for, flash, send_from_directory, session, jsonify, g, abort
+from werkzeug.security import check_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 from cryptography.fernet import Fernet
 
+class ClipboardRequest(Request):
+    # The request is bounded, so keep multipart uploads out of temporary files.
+    def _get_file_stream(self, total_content_length, content_type, filename=None, content_length=None):
+        return BytesIO()
+
+
 app = Flask(__name__)
+app.request_class = ClipboardRequest
 
 # Load a local .env file placed next to this script (if present).
 # This will NOT fetch remote content; it only reads a local file named ".env" next to pastebin.py.
@@ -35,6 +50,26 @@ def load_local_env(env_filename='.env'):
 
 load_local_env()
 
+MAX_FILE_BYTES = 2_000_000
+MAX_TEXT_BYTES = 256 * 1024
+MAX_CLIENT_METADATA_BYTES = 512 * 1024
+MAX_ATTACHMENT_STORAGE = 128 * 1024 * 1024
+app.config.update(MAX_FILE_BYTES=MAX_FILE_BYTES, MAX_TEXT_BYTES=MAX_TEXT_BYTES,
+                  MAX_CLIENT_METADATA_BYTES=MAX_CLIENT_METADATA_BYTES)
+CODE_PATTERN = re.compile(r'(?:[0-9]{6}|[A-Za-z0-9_-]{32})')
+app.config.update(
+    MAX_CONTENT_LENGTH=3 * 1024 * 1024,
+    MAX_FORM_MEMORY_SIZE=720 * 1024,
+    MAX_FORM_PARTS=12,
+    SESSION_COOKIE_SECURE=os.getenv('CLIPBOARD_HTTPS') == '1',
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    TRUSTED_HOSTS=os.getenv('CLIPBOARD_HOSTS', '').split(',') if os.getenv('CLIPBOARD_HOSTS') else None,
+)
+# Enable only behind a proxy which replaces both forwarded headers.
+if os.getenv('CLIPBOARD_TRUST_PROXY') == '1':
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
 DB_NAME = "clipboard.db"
 KEY_FILE = "encryption.key"
 APP_SECRET_FILE = "app_secret.key"
@@ -42,6 +77,7 @@ APP_SECRET_FILE = "app_secret.key"
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_REQUESTS = 40
 RATE_LIMIT_BUCKETS = {}
+RATE_LIMIT_LOCK = Lock()
 ADMIN_ALLOWED_IPS = {
     ip.strip()
     for ip in os.environ.get('ADMIN_ALLOWED_IPS', '127.0.0.1,::1').split(',')
@@ -112,19 +148,13 @@ def inject_admin_visibility():
     }
 
 def get_client_ip():
-    x_forwarded_for = request.headers.get('X-Forwarded-For', '')
-    if x_forwarded_for:
-        return x_forwarded_for.split(',')[0].strip()
     return request.remote_addr or 'unknown'
 
-def get_request_ip(trust_forwarded=True):
-    if trust_forwarded:
-        return get_client_ip()
-    return request.remote_addr or 'unknown'
 
 def is_admin_ip_allowed():
-    current_ip = get_request_ip(trust_forwarded=False)
-    return current_ip in ADMIN_ALLOWED_IPS
+    enabled = (ADMIN_USERNAME and ADMIN_PASSWORD) or ADMIN_ACCESS_TOKEN
+    return bool(enabled) and get_client_ip() in ADMIN_ALLOWED_IPS
+
 
 def require_admin_access(view_func):
     @wraps(view_func)
@@ -140,38 +170,48 @@ def require_admin_access(view_func):
     return wrapped
 
 def is_rate_limited(scope):
-    now = datetime.now().timestamp()
-    bucket_key = f"{scope}:{get_client_ip()}"
-    bucket = RATE_LIMIT_BUCKETS.get(bucket_key, [])
+    now = monotonic()
     window_start = now - RATE_LIMIT_WINDOW_SECONDS
-    bucket = [t for t in bucket if t >= window_start]
-
-    if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
-        RATE_LIMIT_BUCKETS[bucket_key] = bucket
-        return True
-
-    bucket.append(now)
-    RATE_LIMIT_BUCKETS[bucket_key] = bucket
-
-    if len(RATE_LIMIT_BUCKETS) > 5000:
-        for key in list(RATE_LIMIT_BUCKETS.keys()):
-            RATE_LIMIT_BUCKETS[key] = [t for t in RATE_LIMIT_BUCKETS[key] if t >= window_start]
-            if not RATE_LIMIT_BUCKETS[key]:
+    bucket_key = (scope, get_client_ip())
+    with RATE_LIMIT_LOCK:
+        if len(RATE_LIMIT_BUCKETS) >= 5000 and bucket_key not in RATE_LIMIT_BUCKETS:
+            stale_keys = [key for key, times in RATE_LIMIT_BUCKETS.items() if times[-1] < window_start]
+            for key in stale_keys:
                 del RATE_LIMIT_BUCKETS[key]
+            if len(RATE_LIMIT_BUCKETS) >= 5000:
+                return True
 
-    return False
+        bucket = [t for t in RATE_LIMIT_BUCKETS.get(bucket_key, []) if t >= window_start]
+        if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
+            return True
+
+        RATE_LIMIT_BUCKETS[bucket_key] = bucket + [now]
+        return False
+
 
 @app.before_request
-def validate_csrf_for_post_requests():
+def secure_request():
+    g.csp_nonce = secrets.token_urlsafe(24)
+    if request.endpoint in {'index', 'view_clip', 'admin_login'}:
+        if (request.method == 'POST' or request.endpoint == 'view_clip') and is_rate_limited(request.endpoint):
+            abort(429)
     if request.method != 'POST':
         return
 
-    sent_token = request.form.get('csrf_token') or request.headers.get('X-CSRF-Token')
     session_token = session.get('_csrf_token')
+    sent_token = request.headers.get('X-CSRF-Token')
+    if session_token and sent_token is None:
+        sent_token = request.form.get('csrf_token')
+    if not sent_token or not session_token or not secrets.compare_digest(
+        sent_token.encode('utf-8'), session_token.encode('utf-8')
+    ):
+        abort(403)
 
-    if not sent_token or not session_token or sent_token != session_token:
-        flash('درخواست نامعتبر است. لطفاً دوباره تلاش کنید.', 'error')
-        return redirect(url_for('index'))
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return 'حجم فایل یا متن از حد مجاز بیشتر است.', 413
+
 
 def init_db():
     conn = sqlite3.connect(DB_NAME)
@@ -210,6 +250,11 @@ def init_db():
     c.execute('CREATE INDEX IF NOT EXISTS idx_clips_creator_ip ON clips(creator_ip)')
     c.execute('CREATE INDEX IF NOT EXISTS idx_one_time_log_created_at ON one_time_clips_log(created_at)')
 
+    if 'attachment_encrypted' not in columns:
+        c.execute('ALTER TABLE clips ADD COLUMN attachment_encrypted BLOB')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_clips_expire_at ON clips(expire_at)')
+    c.execute('CREATE INDEX IF NOT EXISTS idx_clips_with_attachment ON clips(id) WHERE attachment_encrypted IS NOT NULL')
+
     conn.commit()
     conn.close()
 
@@ -217,6 +262,7 @@ def get_db_connection():
     conn = sqlite3.connect(DB_NAME, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA secure_delete=ON')
     return conn
 
 def calculate_expire_time(duration_str):
@@ -239,20 +285,43 @@ def calculate_expire_time(duration_str):
         return now + timedelta(days=30)
     return None
 
-def is_valid_client_payload(payload_text):
+def is_valid_client_payload(payload_text, has_attachment):
     try:
         payload = json.loads(payload_text)
-    except (TypeError, json.JSONDecodeError):
+        if not isinstance(payload, dict) or set(payload) != {'v', 'alg', 'kdf', 'iter', 'salt', 'iv', 'ct'}:
+            return False
+        if type(payload['v']) is not int or payload['v'] != (2 if has_attachment else 1):
+            return False
+        if payload['alg'] != 'AES-GCM' or payload['kdf'] != 'PBKDF2' or payload['iter'] != 250000:
+            return False
+
+        salt, iv, ciphertext = (
+            base64.b64decode(payload[key], validate=True) for key in ('salt', 'iv', 'ct')
+        )
+        limit = MAX_CLIENT_METADATA_BYTES if has_attachment else MAX_TEXT_BYTES
+        return len(salt) == 16 and len(iv) == 12 and 16 < len(ciphertext) <= limit + 16
+    except (TypeError, ValueError, RecursionError, binascii.Error):
         return False
 
-    required_keys = {'v', 'alg', 'kdf', 'iter', 'salt', 'iv', 'ct'}
-    if not isinstance(payload, dict) or not required_keys.issubset(payload.keys()):
-        return False
 
-    if payload.get('alg') != 'AES-GCM' or payload.get('kdf') != 'PBKDF2':
-        return False
+def safe_filename(name):
+    name = name.replace('\\', '/').rsplit('/', 1)[-1]
+    name = ''.join(char for char in name if char.isprintable()).strip().strip('. ')
+    return name[:160] or 'attachment'
 
-    return True
+
+def purge_expired(conn):
+    now = datetime.now().isoformat(sep=' ')
+    conn.execute('DELETE FROM clips WHERE expire_at <= ?', (now,))
+
+
+@app.cli.command('purge-expired')
+def purge_expired_command():
+    with closing(get_db_connection()) as conn:
+        with conn:
+            purge_expired(conn)
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
 
 def parse_db_datetime(value):
     if not value:
@@ -434,58 +503,48 @@ def fetch_admin_stats(start_dt, end_dt):
     }
 
 def handle_clip_view(code, password_input=None, is_submit=False):
-    conn = get_db_connection()
-    clip = conn.execute('SELECT * FROM clips WHERE code = ?', (code,)).fetchone()
-    
-    if not clip:
-        conn.close()
-        return None, False, 'کد وارد شده معتبر نیست.'
+    with closing(get_db_connection()) as conn, conn:
+        clip = conn.execute('SELECT * FROM clips WHERE code = ?', (code,)).fetchone()
+        if not clip:
+            return None, False, 'کد وارد شده معتبر نیست.'
 
-    expire_at_dt = parse_db_datetime(clip['expire_at'])
-    if expire_at_dt and datetime.now() > expire_at_dt:
-        conn.execute('DELETE FROM clips WHERE code = ?', (code,))
-        conn.commit()
-        conn.close()
-        return None, False, 'این کلیپ منقضی شده است.'
+        expiry = parse_db_datetime(clip['expire_at'])
+        if expiry and datetime.now() >= expiry:
+            conn.execute('DELETE FROM clips WHERE id = ?', (clip['id'],))
+            return None, False, 'این کلیپ منقضی شده است.'
 
-    if clip['is_client_encrypted']:
-        payload = clip['content_encrypted']
-
-        # If one-time, log it and delete
-        if clip['is_one_time']:
-            conn.execute('INSERT INTO one_time_clips_log (is_client_encrypted, creator_ip, created_at, viewed_at) VALUES (?, ?, ?, ?)',
-                        (clip['is_client_encrypted'], clip['creator_ip'], clip['created_at'], datetime.now().isoformat(sep=' ')))
-            conn.execute('DELETE FROM clips WHERE code = ?', (code,))
-            conn.commit()
-
-        conn.close()
-        return {
-            'payload': payload,
-            'code': code,
-            'initial_password': '',
-            'is_one_time': bool(clip['is_one_time'])
-        }, False, None
-
-    if clip['password_hash']:
-        if is_submit:
+        if clip['password_hash']:
+            if not is_submit:
+                return None, True, None
             if not password_input or not check_password_hash(clip['password_hash'], password_input):
-                conn.close()
                 return None, True, 'رمز عبور اشتباه است.'
+
+        attachment = clip['attachment_encrypted']
+        if attachment is not None and clip['is_one_time'] and not is_submit:
+            return {'confirm_one_time_file': True}, False, None
+
+        if clip['is_client_encrypted']:
+            result = {'client_encrypted_payload': clip['content_encrypted']}
         else:
-            conn.close()
-            return None, True, None
+            result = {'clip_content': cipher_suite.decrypt(clip['content_encrypted']).decode('utf-8')}
+            if attachment is not None:
+                name, attachment = cipher_suite.decrypt(attachment).split(b'\0', 1)
+                result['attachment_name'] = name.decode('utf-8')
 
-    decrypted_content = cipher_suite.decrypt(clip['content_encrypted']).decode('utf-8')
+        if attachment is not None:
+            result['attachment_data'] = base64.b64encode(attachment).decode('ascii')
 
-    # If one-time, log it and delete
-    if clip['is_one_time']:
-        conn.execute('INSERT INTO one_time_clips_log (is_client_encrypted, creator_ip, created_at, viewed_at) VALUES (?, ?, ?, ?)',
-                    (clip['is_client_encrypted'], clip['creator_ip'], clip['created_at'], datetime.now().isoformat(sep=' ')))
-        conn.execute('DELETE FROM clips WHERE code = ?', (code,))
-        conn.commit()
-    
-    conn.close()
-    return decrypted_content, False, None
+        if clip['is_one_time']:
+            deleted = conn.execute('DELETE FROM clips WHERE id = ?', (clip['id'],)).rowcount
+            if not deleted:
+                return None, False, 'کد وارد شده معتبر نیست.'
+            conn.execute(
+                'INSERT INTO one_time_clips_log (is_client_encrypted, creator_ip, created_at, viewed_at) '
+                'VALUES (?, ?, ?, ?)',
+                (clip['is_client_encrypted'], clip['creator_ip'], clip['created_at'], datetime.now().isoformat(sep=' ')),
+            )
+        return result, False, None
+
 
 @app.route('/favicon.ico')
 def favicon():
@@ -495,61 +554,74 @@ def favicon():
 def index():
     active_tab = 'create'
     if request.method == 'POST':
-        if is_rate_limited('post-index'):
-            flash('تعداد درخواست‌ها زیاد است. لطفاً کمی بعد تلاش کنید.', 'error')
-            return redirect(url_for('index'))
-
         action = request.form.get('action')
-        
         if action == 'create':
-            content = request.form.get('content')
-            duration = request.form.get('duration')
+            content = request.form.get('content', '')
+            duration = request.form.get('duration', '5m')
+            expiry = calculate_expire_time(duration)
             is_one_time = request.form.get('one_time') == 'on'
             is_client_encrypted = request.form.get('is_client_encrypted') == '1'
-            creator_ip = get_request_ip()
+            files = [file for file in request.files.getlist('attachment') if file.filename]
+            if len(files) > 1 or not expiry:
+                abort(400)
 
-            if not content:
-                flash('محتوایی وارد نشده است.', 'error')
+            attachment = None
+            if files:
+                limit = MAX_FILE_BYTES + (16 if is_client_encrypted else 0)
+                data = files[0].stream.read(limit + 1)
+                if len(data) > limit:
+                    abort(413)
+                if is_client_encrypted:
+                    if len(data) < 16:
+                        abort(400)
+                    attachment = data
+                else:
+                    name = safe_filename(files[0].filename).encode('utf-8')
+                    attachment = cipher_suite.encrypt(name + b'\0' + data)
+
+            if not content and attachment is None:
+                flash('متن یا فایل را وارد کنید.', 'error')
                 return redirect(url_for('index'))
 
-            if is_client_encrypted and not is_valid_client_payload(content):
-                flash('فرمت رمزنگاری سمت کاربر معتبر نیست.', 'error')
-                return redirect(url_for('index'))
-
-            expire_at = calculate_expire_time(duration)
-            expire_at_value = expire_at.isoformat(sep=' ') if expire_at else None
-            # For privacy, we never accept plaintext passwords on the server.
-            # If the client chose client-side encryption, it sets is_client_encrypted=1
-            # and sends the encrypted payload as `content`. Otherwise the server
-            # performs server-side encryption of the plaintext content but does
-            # not record any password hash from the user.
-            password_hash = None
             if is_client_encrypted:
+                if not is_valid_client_payload(content, attachment is not None):
+                    abort(400)
                 encrypted_content = content
             else:
-                encrypted_content = cipher_suite.encrypt(content.encode('utf-8'))
-            
-            code = str(secrets.randbelow(1000000)).zfill(6)
+                plain_content = content.encode('utf-8')
+                if len(plain_content) > MAX_TEXT_BYTES:
+                    abort(413)
+                encrypted_content = cipher_suite.encrypt(plain_content)
 
+            code = secrets.token_urlsafe(24) if attachment is not None else str(secrets.randbelow(1000000)).zfill(6)
             try:
-                conn = get_db_connection()
-                conn.execute('INSERT INTO clips (code, content_encrypted, password_hash, expire_at, is_one_time, is_client_encrypted, creator_ip) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                             (code, encrypted_content, password_hash, expire_at_value, is_one_time, is_client_encrypted, creator_ip))
-                conn.commit()
-                conn.close()
-                return render_template('index.html', created_code=code)
+                with closing(get_db_connection()) as conn, conn:
+                    purge_expired(conn)
+                    if attachment is not None:
+                        used = conn.execute(
+                            'SELECT COALESCE(SUM(length(attachment_encrypted) + length(content_encrypted)), 0) '
+                            'FROM clips WHERE attachment_encrypted IS NOT NULL'
+                        ).fetchone()[0]
+                        if used + len(attachment) + len(encrypted_content) > MAX_ATTACHMENT_STORAGE:
+                            abort(503, 'ظرفیت پیوست‌ها پر است. کمی بعد دوباره تلاش کنید.')
+                    conn.execute(
+                        'INSERT INTO clips (code, content_encrypted, expire_at, is_one_time, is_client_encrypted, '
+                        'creator_ip, attachment_encrypted) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        (code, encrypted_content, expiry.isoformat(sep=' '), is_one_time, is_client_encrypted,
+                         get_client_ip(), attachment),
+                    )
             except sqlite3.IntegrityError:
-                flash('خطا در ایجاد کد، لطفا دوباره تلاش کنید.', 'error')
+                flash('خطا در ایجاد کد، لطفاً دوباره تلاش کنید.', 'error')
                 return redirect(url_for('index'))
+            return render_template('index.html', created_code=code)
 
-        elif action == 'view':
+        if action == 'view':
             active_tab = 'view'
-            code = request.form.get('code')
-            if not code:
-                flash('کد وارد نشده است.', 'error')
+            code = request.form.get('code', '').strip()
+            if not CODE_PATTERN.fullmatch(code):
+                flash('کد وارد شده معتبر نیست.', 'error')
                 return render_template('index.html', active_tab=active_tab)
-
-            return redirect(url_for('view_clip', code=code))
+            return redirect(url_for('view_clip', code=code), code=303)
 
     return render_template('index.html', active_tab=active_tab)
 
@@ -603,61 +675,36 @@ def admin_api_stats():
 
 @app.route('/<code>', methods=['GET', 'POST'])
 def view_clip(code):
-    try:
-        if request.method == 'POST' and is_rate_limited('post-view-clip'):
-            flash('تعداد درخواست‌ها زیاد است. لطفاً کمی بعد تلاش کنید.', 'error')
-            return redirect(url_for('index'))
+    if not CODE_PATTERN.fullmatch(code) or request.method == 'HEAD':
+        abort(404)
 
-        is_submit = request.method == 'POST'
-        password_input = request.form.get('password_view') if is_submit else None
-        
-        content, requires_password, error_msg = handle_clip_view(code, password_input, is_submit=is_submit)
-        
-        if error_msg:
-            flash(error_msg, 'error')
-            if requires_password:
-                return render_template('index.html', direct_code=code, requires_password=True)
-            return render_template('index.html')
-        
-        if requires_password:
-            return render_template('index.html', direct_code=code, requires_password=True)
+    is_submit = request.method == 'POST'
+    password = request.form.get('password_view', '') if is_submit else None
+    content, requires_password, error = handle_clip_view(code, password, is_submit)
+    if error:
+        flash(error, 'error')
+    if requires_password:
+        return render_template('index.html', direct_code=code, requires_password=True)
+    return render_template('index.html', direct_code=code, **(content or {})), 404 if error else 200
 
-        if isinstance(content, dict) and content.get('payload'):
-            return render_template('index.html',
-                                   client_encrypted_payload=content['payload'],
-                                   direct_code=content['code'],
-                                   client_clip_is_one_time=content.get('is_one_time', False),
-                                   initial_password=content.get('initial_password', ''))
-        
-        return render_template('index.html', clip_content=content)
-    except Exception as e:
-        flash('خطایی در پردازش درخواست رخ داد.', 'error')
-        return redirect(url_for('index'))
 
 @app.after_request
 def set_security_headers(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
-    response.headers['Referrer-Policy'] = 'same-origin'
+    response.headers['Referrer-Policy'] = 'no-referrer'
     response.headers['Permissions-Policy'] = 'geolocation=(), microphone=(), camera=()'
-    admin_prefix = f"/{ADMIN_SECRET_PATH}" if ADMIN_SECRET_PATH else '/admin'
-    if request.path.startswith(admin_prefix):
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-        response.headers['Pragma'] = 'no-cache'
-        response.headers['Expires'] = '0'
-        # Content Security Policy for admin pages (allow inline scripts since page is protected by auth + IP)
-        csp = (
-            "default-src 'none'; "
-            "script-src 'self' 'unsafe-inline'; "
-            "style-src 'self'; "
-            "font-src 'self'; "
-            "img-src 'self' data:; "
-            "connect-src 'self'; "
-            "base-uri 'none'; "
-            "form-action 'self'; "
-            "frame-ancestors 'none';"
-        )
-        response.headers['Content-Security-Policy'] = csp
+    if request.endpoint not in {'static', 'favicon', 'local_chart_js'}:
+        response.headers['Cache-Control'] = 'no-store'
+    nonce = getattr(g, 'csp_nonce', '')
+    response.headers['Content-Security-Policy'] = (
+        "default-src 'none'; "
+        f"script-src 'self' 'nonce-{nonce}'; "
+        "style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+    if app.config['SESSION_COOKIE_SECURE'] and request.is_secure:
+        response.headers['Strict-Transport-Security'] = 'max-age=31536000'
     return response
 
 
@@ -679,33 +726,11 @@ app.add_url_rule(f"{admin_base}/logout", endpoint='admin_logout', view_func=admi
 app.add_url_rule(f"{admin_base}", endpoint='admin_dashboard', view_func=admin_dashboard)
 app.add_url_rule(f"{admin_base}/api/stats", endpoint='admin_api_stats', view_func=admin_api_stats)
 
-@app.route('/consume-client-clip', methods=['POST'])
-def consume_client_clip():
-    if is_rate_limited('post-consume-client-clip'):
-        return {'ok': False, 'error': 'rate_limited'}, 429
-
-    code = request.form.get('code')
-    if not code:
-        return {'ok': False}, 400
-
-    conn = get_db_connection()
-    clip = conn.execute('SELECT code, is_client_encrypted, is_one_time, creator_ip, created_at FROM clips WHERE code = ?', (code,)).fetchone()
-
-    if clip and clip['is_one_time']:
-        # Log the one-time clip and delete from main table
-        conn.execute('INSERT INTO one_time_clips_log (is_client_encrypted, creator_ip, created_at, viewed_at) VALUES (?, ?, ?, ?)',
-                    (clip['is_client_encrypted'], clip['creator_ip'], clip['created_at'], datetime.now().isoformat(sep=' ')))
-        conn.execute('DELETE FROM clips WHERE code = ?', (code,))
-        conn.commit()
-
-    conn.close()
-    return {'ok': True}
-
 if __name__ == '__main__':
     init_db()
     context = ('cert.pem', 'key.pem')
     if os.path.exists(context[0]) and os.path.exists(context[1]):
-        app.run(debug=False, host='0.0.0.0', port=5091, ssl_context=context)
+        app.run(debug=False, host='127.0.0.1', port=5091, ssl_context=context)
     else:
-        app.run(debug=False, host='0.0.0.0', port=5090)
+        app.run(debug=False, host='127.0.0.1', port=5090)
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Remove expired Secure Clipboard data
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/secure-clipboard/state
+Environment=PYTHONPATH=%h/.local/share/secure-clipboard/app
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=%h/.local/share/secure-clipboard/venv/bin/flask --app pastebin purge-expired

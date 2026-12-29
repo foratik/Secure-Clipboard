@@ -21,6 +21,7 @@ The application is publicly available at **[clip-board.ir](https://clip-board.ir
 
 ## ✨ Highlights
 
+- **Optional attachments** up to 2 MB (2,000,000 bytes), with or without accompanying text
 - **Short-lived links** with configurable expiration times
 - **Client-side encryption** in the browser when a password is entered
 - **One-time clips** that are deleted after the first successful view
@@ -55,7 +56,7 @@ ADMIN_ACCESS_TOKEN=
 ## 🚀 Quick start
 
 ```bash
-pip install flask cryptography werkzeug
+pip install -r requirements.txt
 python pastebin.py
 ```
 
@@ -67,9 +68,22 @@ If `cert.pem` and `key.pem` are present in the project root, the app also serves
 
 ## 🔎 What’s stored
 
-- Normal clips are encrypted on the server before being saved.
+- Normal clips are encrypted on the server before being saved. Password-protected attachments keep both the filename and file bytes encrypted in the browser.
+- Clips with attachments use 32-character random access codes. Text-only clips retain six-digit codes.
+- Attachments are downloaded as binary files. The app does not open or scan their contents.
+- Uploads are limited to one file and 256 KiB of text. The database allows up to 128 MiB of active attachment records.
 - Password-protected clips are encrypted in the browser; the server receives only the encrypted payload.
-- One-time clips are removed from the main table after the first view, while separate analytics keep only counts and metadata.
+- One-time clips are removed from the main table after the first view, while separate analytics keep only counts and metadata. One-time attachments require an explicit open action so link previews do not consume them.
+
+---
+
+## Production deployment
+
+Keep credentials in a private environment file. If you previously used the credentials committed in this repository's history, rotate them before enabling admin access.
+
+The example units in `deploy/` run Gunicorn on loopback under systemd and remove expired clips every five minutes. Put the app and virtual environment under `~/.local/share/secure-clipboard/app` and `~/.local/share/secure-clipboard/venv`. Keep the persistent database and generated keys in the private `state` directory. Back up the database together with its encryption key if applicable to your retention policy.
+
+The Nginx example expects a certificate named `secure-clipboard` for both domains. For webroot issuance, first enable `nginx-acme.conf` and use `/var/www/secure-clipboard-acme` as the webroot. Replace it with `nginx.conf` once the certificate is available. Configure any CDN to verify HTTPS to the origin and bypass caching for application responses. Only trust forwarded client addresses from the CDN's verified proxy ranges. Keep URL access logging disabled for this site because share codes grant access.
 
 ---
 

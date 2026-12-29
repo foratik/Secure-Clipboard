@@ -1,0 +1,20 @@
+[Unit]
+Description=Secure Clipboard
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/secure-clipboard/state
+Environment=PYTHONPATH=%h/.local/share/secure-clipboard/app
+Environment=CLIPBOARD_HTTPS=1
+Environment=CLIPBOARD_TRUST_PROXY=1
+Environment=CLIPBOARD_HOSTS=clip-board.ir,paste.sforati.ir
+EnvironmentFile=-%h/.local/share/secure-clipboard/state/service.env
+UMask=0077
+NoNewPrivileges=yes
+ExecStartPre=%h/.local/share/secure-clipboard/venv/bin/python -c 'from pastebin import init_db; init_db()'
+ExecStart=%h/.local/share/secure-clipboard/venv/bin/gunicorn --bind 127.0.0.1:5090 --workers 1 --threads 4 --no-control-socket --backlog 64 --timeout 30 --forwarded-allow-ips= pastebin:app
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
