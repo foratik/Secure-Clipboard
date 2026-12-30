@@ -92,3 +92,13 @@ The Nginx example expects a certificate named `secure-clipboard` for both domain
 - `static/Vazir-Regular-FD.woff2` for the Persian UI
 - `static/chart.umd.min.js` for the dashboard charts
 
+
+## GitHub Actions
+
+The CI/CD workflow builds the production Docker image and runs application tests for pushes and pull requests. A successful push to `main` deploys automatically. The same workflow can be run manually from `main`.
+
+The `production` GitHub environment is restricted to that branch. It stores `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, and `DEPLOY_KNOWN_HOSTS` as environment secrets. Use a dedicated deploy key with an OpenSSH `restrict,command="..."` entry, and derive the known-hosts line from a previously verified connection. The application database and runtime encryption keys stay in the server's private state directory.
+
+Install a trusted copy of `deploy/docker/deploy.sh` as the forced command outside the Git checkout. On an existing Docker deployment, initialize `~/.local/share/secure-clipboard/active-container` with the current app container name before enabling the SSH key. The server independently verifies the requested commit against the tip of `main`, health-checks the new container before switching, and restores the previous container if the HTTPS checks fail. Database changes must support both versions during the switch.
+
+The runtime image pins its base image digest and the hashes of approved Linux wheels. When updating dependencies, update `requirements.txt` and `deploy/docker/requirements.lock` together.

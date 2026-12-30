@@ -1,0 +1,11 @@
+*
+!requirements.txt
+!pastebin.py
+!static/
+!static/**
+!templates/
+!templates/**
+!deploy/
+!deploy/docker/
+!deploy/docker/Dockerfile
+!deploy/docker/requirements.lock
